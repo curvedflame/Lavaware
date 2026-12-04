@@ -9,6 +9,9 @@ elseif game.PlaceId == 3623096087 then
 elseif game.PlaceId == 8737899170 then
     url = "https://raw.githubusercontent.com/curvedflame/Lavaware/refs/heads/main/petsim.lua"
 
+elseif game.PlaceId == 142823291 then
+    url = "https://raw.githubusercontent.com/curvedflame/Lavaware/refs/heads/main/mm2.lua"
+
 else
     url = "https://raw.githubusercontent.com/curvedflame/Lavaware/refs/heads/main/universal.lua"
 end

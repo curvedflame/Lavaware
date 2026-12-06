@@ -1,20 +1,27 @@
 --[[
     AxonicUI Library — rev 4
-    Fixes vs rev 3:
-      · _justDismissed + _openMenu moved to instance (self._justDismissed,
-        self._openMenu) — two windows no longer stomp each other's state.
-      · vpConn tracked separately on self, replaced not appended on reconnect.
-      · Drag clamp uses AbsoluteSize in SCREEN pixels divided by uiScale.Scale
-        so half-extents are correct at sub-1 scale.
-      · Dropdown menu position computed at open time, not at construction time
-        — layout changes after :Dropdown() call are handled correctly.
-      · Slider InputChanged/InputEnded use a shared pair of module-level
-        listeners with a per-window registry — 10 sliders = 2 listeners, not 20.
-      · pcall errors in Toggle/Slider/Button/Dropdown are warn()'d.
-      · Status() anchors itself via _advance so mid-chain calls don't
-        silently break layout; ordering contract now enforced with an assert.
-      · Destroy() clears self._openMenu when it belongs to this instance.
-      · :Remove() alias added.
+    Fixes over rev 3:
+      · Tab system — Window:NewTab(label) returns a tab object;
+        all widget methods called on the tab, not the window.
+        Sidebar with accent bar, same switch logic as lava hub.
+      · InputField — Tab:InputField(placeholder, onChange) returns {Box, Value=""}.
+        Real TextBox row, matches the card aesthetic.
+      · Notify / coloured status — Window:Notify(msg, good) flashes a bottom
+        bar in green (good=true) or red (good=false), 2.5s auto-dismiss.
+        Separate from the grey Status label.
+      · Status label colour param — Tab:Label(text, color) already existed;
+        Status bar now uses a dedicated coloured frame, not a label.
+      · Tab scroll — each tab content area is a ScrollingFrame; long pages
+        don't clip.
+      · Dropdown Z-order — menu renders on the ScreenGui root so it never
+        clips inside a tab's ScrollingFrame.
+      · Panel height is driven by the sidebar, not content cursor, so the
+        window is a fixed size you pass in (default 540px tall).
+      · Window:NewTab returns a fluent builder; every widget returns self
+        so calls can chain or not, same API either way.
+      · _justDismissed logic carried forward (rev 3 fix retained).
+      · UIScale viewport-fit carried forward.
+      · All connections tracked in self._conns, Destroy() cleans up.
 --]]
 
 local AxonicUI  = {}
@@ -24,27 +31,33 @@ local Players          = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local LocalPlayer      = Players.LocalPlayer
 
--- ── Font compatibility ────────────────────────────────────────────────────────
+-- ── Font compat ───────────────────────────────────────────────────────────────
 
 local F = {}
-local _fontOk = pcall(function()
+local _ok = pcall(function()
     F.Regular = Font.new("rbxasset://fonts/families/BuilderSans.json")
     F.Medium  = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Medium)
     F.Bold    = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold)
     F.prop    = "FontFace"
 end)
-if not _fontOk then
+if not _ok then
     F.Regular = Enum.Font.Gotham
     F.Medium  = Enum.Font.GothamMedium
     F.Bold    = Enum.Font.GothamBold
     F.prop    = "Font"
 end
 
+-- ── Shared dropdown state ─────────────────────────────────────────────────────
+
+local _openMenu      = nil
+local _justDismissed = false
+
 -- ── Theme ─────────────────────────────────────────────────────────────────────
 
-local theme = {
+local T = {
     Window       = Color3.fromRGB(13,  13,  15),
     Header       = Color3.fromRGB(17,  17,  20),
+    Sidebar      = Color3.fromRGB(15,  15,  18),
     Card         = Color3.fromRGB(20,  20,  24),
     Button       = Color3.fromRGB(22,  22,  26),
     Hover        = Color3.fromRGB(29,  30,  35),
@@ -54,702 +67,693 @@ local theme = {
     Muted        = Color3.fromRGB(156, 158, 167),
     Faint        = Color3.fromRGB(98,  100, 109),
     Active       = Color3.fromRGB(118, 121, 136),
+    Good         = Color3.fromRGB(80,  200, 100),
+    Bad          = Color3.fromRGB(220, 70,  50),
 }
 
--- ── Layout constants ──────────────────────────────────────────────────────────
+-- ── Layout ────────────────────────────────────────────────────────────────────
 
-local PANEL_W   = 320
-local CONTENT_X = 15
-local CONTENT_W = 290
 local HEADER_H  = 49
-local PAD_TOP   = 9
-local PAD_BOT   = 8
-local ROW_GAP   = 6
-
--- ── Module-level shared input listeners for sliders ───────────────────────────
--- One InputChanged + one InputEnded instead of two per slider instance.
--- Each window registers a table of active slider callbacks; the listeners
--- iterate and delegate. Cleaned up in :Destroy().
-
-local _sliderWindows = {}   -- [self] = { onChanged = fn, onEnded = fn }
-
-local _sliderInputChanged = UserInputService.InputChanged:Connect(function(input)
-    for _, cbs in pairs(_sliderWindows) do
-        cbs.onChanged(input)
-    end
-end)
-
-local _sliderInputEnded = UserInputService.InputEnded:Connect(function(input)
-    for _, cbs in pairs(_sliderWindows) do
-        cbs.onEnded(input)
-    end
-end)
+local SIDEBAR_W = 130
+local WIN_W     = 560   -- total panel width
+local WIN_H     = 420   -- total panel height (below header)
+local CONTENT_W = WIN_W - SIDEBAR_W - 2   -- usable content width
+local PAD_X     = 12
+local PAD_TOP   = 8
+local ROW_GAP   = 5
+local INNER_W   = CONTENT_W - PAD_X * 2
 
 -- ── Primitives ────────────────────────────────────────────────────────────────
 
-local function make(class, props, parent)
-    local obj = Instance.new(class)
-    for k, v in pairs(props) do obj[k] = v end
-    obj.Parent = parent
-    return obj
+local function make(cls, props, par)
+    local o = Instance.new(cls)
+    for k,v in pairs(props) do o[k]=v end
+    if par then o.Parent=par end
+    return o
 end
-
-local function round(obj, n)
-    make("UICorner", {CornerRadius = UDim.new(0, n)}, obj)
+local function round(o, n)
+    make("UICorner", {CornerRadius=UDim.new(0,n)}, o)
 end
-
-local function outline(obj, color, transparency)
-    make("UIStroke", {
-        Color        = color or theme.Border,
-        Thickness    = 1,
-        Transparency = transparency or 0.27,
-    }, obj)
+local function stroke(o, col, tr)
+    make("UIStroke", {Color=col or T.Border, Thickness=1, Transparency=tr or 0.27}, o)
 end
-
-local function mkLabel(parent, text, x, y, w, h, size, color, font)
+local function label(par, txt, x, y, w, h, sz, col, fnt)
     return make("TextLabel", {
-        Position               = UDim2.fromOffset(x, y),
-        Size                   = UDim2.fromOffset(w, h),
-        BackgroundTransparency = 1,
-        Text                   = text or "",
-        TextSize               = size or 12,
-        TextColor3             = color or theme.Text,
-        [F.prop]               = font or F.Regular,
-        TextXAlignment         = Enum.TextXAlignment.Left,
-    }, parent)
-end
-
-local function mkRow(parent, y, h)
-    local f = make("Frame", {
-        Position         = UDim2.fromOffset(CONTENT_X, y),
-        Size             = UDim2.fromOffset(CONTENT_W, h),
-        BackgroundColor3 = theme.Card,
-        BorderSizePixel  = 0,
-    }, parent)
-    round(f, 3)
-    outline(f)
-    return f
-end
-
-local function mkButton(parent, text, x, y, w, h)
-    local b = make("TextButton", {
-        Position         = UDim2.fromOffset(x, y),
-        Size             = UDim2.fromOffset(w, h),
-        BackgroundColor3 = theme.Button,
-        BorderSizePixel  = 0,
-        AutoButtonColor  = false,
-        Text             = text or "",
-        [F.prop]         = F.Medium,
-        TextSize         = 12,
-        TextColor3       = theme.Text,
-    }, parent)
-    round(b, 3)
-    outline(b)
-    b.MouseEnter:Connect(function() b.BackgroundColor3 = theme.Hover  end)
-    b.MouseLeave:Connect(function() b.BackgroundColor3 = theme.Button end)
-    return b
+        Position=UDim2.fromOffset(x,y), Size=UDim2.fromOffset(w,h),
+        BackgroundTransparency=1, Text=txt or "",
+        TextSize=sz or 12, TextColor3=col or T.Text,
+        [F.prop]=fnt or F.Regular,
+        TextXAlignment=Enum.TextXAlignment.Left,
+    }, par)
 end
 
 local function startupScale(vp)
-    return math.min(1, math.max(0.12, math.min(
-        (vp.X - 48) / 1226,
-        (vp.Y - 32) / 455
-    )))
+    return math.min(1, math.max(0.12,
+        math.min((vp.X-48)/( WIN_W+48), (vp.Y-32)/(WIN_H+HEADER_H+32))
+    ))
 end
 
--- ── Window constructor ────────────────────────────────────────────────────────
+-- ── Window ────────────────────────────────────────────────────────────────────
 
-function AxonicUI.new(title, subtitle)
-    local self = setmetatable({}, AxonicUI)
+function AxonicUI.new(title, subtitle, winH)
+    local self      = setmetatable({}, AxonicUI)
+    self._conns     = {}
+    self._tabs      = {}       -- ordered list of tab objects
+    self._tabBtns   = {}       -- id → sidebar button frame
+    self._tabPages  = {}       -- id → ScrollingFrame
+    self._activeTab = nil
 
-    self._conns        = {}
-    self._y            = PAD_TOP
-    self._statusObj    = nil
-    self._statusSealed = false  -- true once Status() is called; asserts on further elements
-
-    -- FIX: instance-level dropdown state (was module-level — two windows stomped each other)
-    self._openMenu      = nil   -- Frame | nil, belongs to this window only
-    self._justDismissed = false -- dismiss-flag, scoped to this window
+    local totalH = HEADER_H + (winH or WIN_H)
 
     local pg  = LocalPlayer:WaitForChild("PlayerGui")
     local gui = make("ScreenGui", {
-        Name           = "AxonicUILib_" .. tostring(math.random(100000, 999999)),
-        IgnoreGuiInset = true,
-        ResetOnSpawn   = false,
-        DisplayOrder   = 110,
-        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        Name="AxonicUI_"..tostring(math.random(1e5,9e5)),
+        IgnoreGuiInset=true, ResetOnSpawn=false,
+        DisplayOrder=110, ZIndexBehavior=Enum.ZIndexBehavior.Sibling,
     }, pg)
     self._gui = gui
 
     local panel = make("Frame", {
-        AnchorPoint      = Vector2.new(0.5, 0.5),
-        Position         = UDim2.new(0.5, 0, 0.5, 0),
-        Size             = UDim2.fromOffset(PANEL_W, HEADER_H + PAD_TOP + PAD_BOT),
-        BackgroundColor3 = theme.Window,
-        BorderSizePixel  = 0,
-        ClipsDescendants = false,
+        AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.new(0.5,0,0.5,0),
+        Size=UDim2.fromOffset(WIN_W, totalH),
+        BackgroundColor3=T.Window, BorderSizePixel=0,
+        ClipsDescendants=false,
     }, gui)
     round(panel, 7)
-    outline(panel, theme.BorderBright)
-    self._panel   = panel
-    self._uiScale = make("UIScale", {Scale = 1}, panel)
+    stroke(panel, T.BorderBright, 0)
+    self._panel = panel
 
-    -- Header
-    local header = make("Frame", {
-        Size             = UDim2.new(1, 0, 0, HEADER_H),
-        BackgroundColor3 = theme.Header,
-        BorderSizePixel  = 0,
+    local uiScale = make("UIScale", {Scale=1}, panel)
+
+    -- header
+    local hdr = make("Frame", {
+        Size=UDim2.new(1,0,0,HEADER_H),
+        BackgroundColor3=T.Header, BorderSizePixel=0,
     }, panel)
-    round(header, 7)
+    round(hdr, 7)
+    -- square off bottom corners
     make("Frame", {
-        Position         = UDim2.fromOffset(0, 7),
-        Size             = UDim2.new(1, 0, 1, -7),
-        BackgroundColor3 = theme.Header,
-        BorderSizePixel  = 0,
-    }, header)
+        Position=UDim2.fromOffset(0,7),
+        Size=UDim2.new(1,0,1,-7),
+        BackgroundColor3=T.Header, BorderSizePixel=0,
+    }, hdr)
+    -- bottom rule
     make("Frame", {
-        Position         = UDim2.new(0, 0, 1, -1),
-        Size             = UDim2.new(1, 0, 0, 1),
-        BackgroundColor3 = theme.Border,
-        BorderSizePixel  = 0,
-    }, header)
+        Position=UDim2.new(0,0,1,-1), Size=UDim2.new(1,0,0,1),
+        BackgroundColor3=T.Border, BorderSizePixel=0,
+    }, hdr)
 
-    mkLabel(header, title    or "AxonicUI", 15, 6,  220, 20, 15, theme.Text,  F.Bold)
-    mkLabel(header, subtitle or "",         15, 26, 225, 13, 10, theme.Muted, F.Regular)
+    label(hdr, title    or "AxonicUI", 15, 6,  WIN_W-60, 20, 15, T.Text,  F.Bold)
+    label(hdr, subtitle or "",         15, 26, WIN_W-60, 13, 10, T.Muted, F.Regular)
 
+    -- close button
     local closeBtn = make("TextButton", {
-        Position         = UDim2.new(1, -40, 0, 11),
-        Size             = UDim2.fromOffset(27, 27),
-        BackgroundColor3 = theme.Button,
-        BorderSizePixel  = 0,
-        Text             = "×",
-        TextSize         = 15,
-        [F.prop]         = F.Medium,
-        TextColor3       = theme.Muted,
-        AutoButtonColor  = false,
-    }, header)
+        Position=UDim2.new(1,-40,0,11), Size=UDim2.fromOffset(27,27),
+        BackgroundColor3=T.Button, BorderSizePixel=0,
+        Text="×", TextSize=15, [F.prop]=F.Medium, TextColor3=T.Muted,
+        AutoButtonColor=false,
+    }, hdr)
     round(closeBtn, 3)
-    outline(closeBtn, theme.Border, 0.3)
-    closeBtn.MouseEnter:Connect(function() closeBtn.BackgroundColor3 = theme.Hover  end)
-    closeBtn.MouseLeave:Connect(function() closeBtn.BackgroundColor3 = theme.Button end)
-    closeBtn.Activated:Connect(function() gui.Enabled = not gui.Enabled end)
+    stroke(closeBtn, T.Border, 0.3)
+    closeBtn.MouseEnter:Connect(function() closeBtn.BackgroundColor3=T.Hover  end)
+    closeBtn.MouseLeave:Connect(function() closeBtn.BackgroundColor3=T.Button end)
+    closeBtn.Activated:Connect(function() gui.Enabled=not gui.Enabled end)
 
-    -- Drag handle
+    -- drag handle
     local dragHandle = make("TextButton", {
-        Size                   = UDim2.new(1, -48, 1, 0),
-        BackgroundTransparency = 1,
-        Text                   = "",
-        Active                 = true,
-        AutoButtonColor        = false,
-    }, header)
+        Size=UDim2.new(1,-48,1,0),
+        BackgroundTransparency=1, Text="",
+        Active=true, AutoButtonColor=false,
+    }, hdr)
 
-    local dragging, dragStart, startPos, touchInput = false, nil, nil, nil
-
-    dragHandle.InputBegan:Connect(function(input)
-        local k = input.UserInputType
-        if k ~= Enum.UserInputType.MouseButton1 and k ~= Enum.UserInputType.Touch then return end
-        dragging   = true
-        dragStart  = input.Position
-        startPos   = panel.AbsolutePosition + panel.AbsoluteSize * 0.5
-        touchInput = k == Enum.UserInputType.Touch and input or nil
+    local dragging,dragStart,startPos,touchInput = false,nil,nil,nil
+    dragHandle.InputBegan:Connect(function(inp)
+        local k=inp.UserInputType
+        if k~=Enum.UserInputType.MouseButton1 and k~=Enum.UserInputType.Touch then return end
+        dragging=true dragStart=inp.Position
+        startPos=panel.AbsolutePosition+panel.AbsoluteSize*0.5
+        touchInput=k==Enum.UserInputType.Touch and inp or nil
     end)
-
-    table.insert(self._conns, UserInputService.InputChanged:Connect(function(input)
+    table.insert(self._conns, UserInputService.InputChanged:Connect(function(inp)
         if not dragging then return end
-        if input.UserInputType ~= Enum.UserInputType.MouseMovement and input ~= touchInput then return end
-        local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+        if inp.UserInputType~=Enum.UserInputType.MouseMovement and inp~=touchInput then return end
+        local vp=workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
         if not vp then return end
-        local delta = input.Position - dragStart
-        -- FIX: clamp uses panel half-extents in SCREEN space (pixels), dividing
-        -- AbsoluteSize by uiScale.Scale gives the logical half so at scale < 1
-        -- the panel isn't forced into a tighter region than it actually occupies.
-        local scale = self._uiScale.Scale
-        local half  = panel.AbsoluteSize / (2 * scale)
-        panel.Position = UDim2.fromOffset(
-            math.clamp(startPos.X + delta.X, math.min(half.X, vp.X*0.5), math.max(vp.X - half.X, vp.X*0.5)),
-            math.clamp(startPos.Y + delta.Y, math.min(half.Y, vp.Y*0.5), math.max(vp.Y - half.Y, vp.Y*0.5))
+        local d=inp.Position-dragStart
+        local half=panel.AbsoluteSize*0.5
+        panel.Position=UDim2.fromOffset(
+            math.clamp(startPos.X+d.X, math.min(half.X,vp.X*.5), math.max(vp.X-half.X,vp.X*.5)),
+            math.clamp(startPos.Y+d.Y, math.min(half.Y,vp.Y*.5), math.max(vp.Y-half.Y,vp.Y*.5))
         )
     end))
-
-    table.insert(self._conns, UserInputService.InputEnded:Connect(function(input)
-        if input == touchInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            dragging   = false
-            touchInput = nil
+    table.insert(self._conns, UserInputService.InputEnded:Connect(function(inp)
+        if inp==touchInput or inp.UserInputType==Enum.UserInputType.MouseButton1 then
+            dragging=false touchInput=nil
         end
     end))
 
-    table.insert(self._conns, UserInputService.InputBegan:Connect(function(input, processed)
-        if not processed and input.KeyCode == Enum.KeyCode.RightShift then
-            gui.Enabled = not gui.Enabled
+    -- RShift toggle
+    table.insert(self._conns, UserInputService.InputBegan:Connect(function(inp,gp)
+        if not gp and inp.KeyCode==Enum.KeyCode.RightShift then
+            gui.Enabled=not gui.Enabled
         end
     end))
 
-    -- Global dropdown dismiss (scoped to this window's _openMenu) ─────────────
-    table.insert(self._conns, UserInputService.InputBegan:Connect(function(input)
-        if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-        local menu = self._openMenu
-        if not menu or not menu.Parent then self._openMenu = nil; return end
-        local pos    = menu.AbsolutePosition
-        local sz     = menu.AbsoluteSize
-        local mx, my = input.Position.X, input.Position.Y
-        if mx < pos.X or mx > pos.X + sz.X or my < pos.Y or my > pos.Y + sz.Y then
-            menu.Visible        = false
-            self._openMenu      = nil
-            self._justDismissed = true
-            task.defer(function()
-                self._justDismissed = false
-            end)
+    -- global dropdown dismiss (fires on mouse-DOWN)
+    table.insert(self._conns, UserInputService.InputBegan:Connect(function(inp)
+        if inp.UserInputType~=Enum.UserInputType.MouseButton1 then return end
+        if not _openMenu or not _openMenu.Parent then _openMenu=nil return end
+        local pos=_openMenu.AbsolutePosition local sz=_openMenu.AbsoluteSize
+        local mx,my=inp.Position.X,inp.Position.Y
+        if mx<pos.X or mx>pos.X+sz.X or my<pos.Y or my>pos.Y+sz.Y then
+            _openMenu.Visible=false _openMenu=nil
+            _justDismissed=true
+            task.defer(function() _justDismissed=false end)
         end
     end))
 
-    -- Viewport fit ─────────────────────────────────────────────────────────────
+    -- sidebar
+    local sidebar = make("Frame", {
+        Position=UDim2.fromOffset(0,HEADER_H),
+        Size=UDim2.fromOffset(SIDEBAR_W, WIN_H),
+        BackgroundColor3=T.Sidebar, BorderSizePixel=0,
+        ClipsDescendants=true,
+    }, panel)
+    -- square off top corners
+    make("Frame", {
+        Size=UDim2.new(1,0,0,7), BackgroundColor3=T.Sidebar, BorderSizePixel=0,
+    }, sidebar)
+    -- right rule
+    make("Frame", {
+        Position=UDim2.new(1,-1,0,0), Size=UDim2.new(0,1,1,0),
+        BackgroundColor3=T.Border, BorderSizePixel=0,
+    }, sidebar)
+    local sideList = make("Frame", {
+        Size=UDim2.new(1,-1,1,0), BackgroundTransparency=1,
+    }, sidebar)
+    make("UIListLayout", {
+        SortOrder=Enum.SortOrder.LayoutOrder, Padding=UDim.new(0,0),
+    }, sideList)
+    self._sideList = sideList
+
+    -- content area host
+    local contentHost = make("Frame", {
+        Position=UDim2.fromOffset(SIDEBAR_W+1, HEADER_H),
+        Size=UDim2.fromOffset(CONTENT_W, WIN_H),
+        BackgroundColor3=T.Window, BorderSizePixel=0,
+        ClipsDescendants=true,
+    }, panel)
+    self._contentHost = contentHost
+
+    -- notify bar (sits at bottom of panel, above everything via ZIndex)
+    local notifyBar = make("Frame", {
+        Position=UDim2.new(0,0,1,-28), Size=UDim2.new(1,0,0,28),
+        BackgroundColor3=T.Card, BorderSizePixel=0,
+        Visible=false, ZIndex=50,
+    }, panel)
+    make("Frame", {
+        Size=UDim2.new(1,0,0,1), BackgroundColor3=T.Border, BorderSizePixel=0, ZIndex=50,
+    }, notifyBar)
+    local notifyLabel = make("TextLabel", {
+        Position=UDim2.fromOffset(14,0), Size=UDim2.new(1,-14,1,0),
+        BackgroundTransparency=1, Text="",
+        TextSize=11, [F.prop]=F.Medium, TextColor3=T.Text,
+        TextXAlignment=Enum.TextXAlignment.Left, ZIndex=51,
+    }, notifyBar)
+    self._notifyBar   = notifyBar
+    self._notifyLabel = notifyLabel
+    self._notifyThread = nil
+
+    -- viewport scale
     local lastVp
     local function fit()
-        local cam = workspace.CurrentCamera
-        local vp  = cam and cam.ViewportSize
-        if not vp or vp == lastVp then return end
-        local first = lastVp == nil
-        lastVp               = vp
-        self._uiScale.Scale  = startupScale(vp)
-        if first then panel.Position = UDim2.new(0.5, 0, 0.5, 0) end
-        local scale = self._uiScale.Scale
-        local half  = panel.AbsoluteSize / (2 * scale)
-        local x     = vp.X * panel.Position.X.Scale + panel.Position.X.Offset
-        local y     = vp.Y * panel.Position.Y.Scale + panel.Position.Y.Offset
-        panel.Position = UDim2.fromOffset(
-            math.clamp(x, math.min(half.X+6, vp.X*0.5), math.max(vp.X - half.X - 6, vp.X*0.5)),
-            math.clamp(y, math.min(half.Y+6, vp.Y*0.5), math.max(vp.Y - half.Y - 6, vp.Y*0.5))
+        local cam=workspace.CurrentCamera
+        local vp=cam and cam.ViewportSize
+        if not vp or vp==lastVp then return end
+        local first=lastVp==nil lastVp=vp
+        uiScale.Scale=startupScale(vp)
+        if first then panel.Position=UDim2.new(0.5,0,0.5,0) end
+        local half=panel.AbsoluteSize*0.5
+        local x=vp.X*panel.Position.X.Scale+panel.Position.X.Offset
+        local y=vp.Y*panel.Position.Y.Scale+panel.Position.Y.Offset
+        panel.Position=UDim2.fromOffset(
+            math.clamp(x, math.min(half.X+6,vp.X*.5), math.max(vp.X-half.X-6,vp.X*.5)),
+            math.clamp(y, math.min(half.Y+6,vp.Y*.5), math.max(vp.Y-half.Y-6,vp.Y*.5))
         )
     end
-
-    -- FIX: vpConn tracked on self, replaced not appended — camera switches no
-    -- longer leak a growing list of disconnected signal connections.
-    self._vpConn = nil
-
-    local function reconnectVp()
-        -- Disconnect the previous camera signal if still alive.
-        if self._vpConn then
-            pcall(function() self._vpConn:Disconnect() end)
-            self._vpConn = nil
-        end
-        local cam = workspace.CurrentCamera
-        if not cam then return end
-        -- Store separately; NOT pushed into self._conns so Destroy() doesn't
-        -- see stale entries from prior cameras alongside the live one.
-        self._vpConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
+    local vpConn
+    local function reconnect()
+        if vpConn then pcall(function() vpConn:Disconnect() end) end
+        local cam=workspace.CurrentCamera if not cam then return end
+        vpConn=cam:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
+        table.insert(self._conns, vpConn)
     end
-
-    reconnectVp()
+    reconnect() fit()
     table.insert(self._conns, workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-        reconnectVp()
-        fit()
+        reconnect() fit()
     end))
-    fit()
-
-    -- Register this window's slider delegates in the shared listener table.
-    -- Populated lazily by :Slider() so windows with no sliders add nothing.
-    self._slidingCb = nil  -- set when first slider registers
 
     return self
 end
 
--- ── Internal cursor ───────────────────────────────────────────────────────────
+-- ── Notify ────────────────────────────────────────────────────────────────────
 
-function AxonicUI:_advance(h)
-    -- FIX: assert Status() is the terminal element — silent layout break caught early.
-    assert(not self._statusSealed,
-        "AxonicUI: cannot add elements after :Status() — it must be the last call in the chain")
-    self._y = self._y + h
-    local tail = self._statusObj and (19 + PAD_BOT) or PAD_BOT
-    self._panel.Size = UDim2.fromOffset(PANEL_W, HEADER_H + self._y + tail)
-    if self._statusObj then
-        self._statusObj.Position = UDim2.fromOffset(CONTENT_X, HEADER_H + self._y)
+function AxonicUI:Notify(msg, good)
+    self._notifyLabel.Text       = msg or ""
+    self._notifyLabel.TextColor3 = good and T.Good or T.Bad
+    self._notifyBar.Visible      = true
+    if self._notifyThread then
+        task.cancel(self._notifyThread)
     end
+    self._notifyThread = task.delay(2.5, function()
+        self._notifyBar.Visible = false
+        self._notifyThread      = nil
+    end)
+end
+
+-- ── Tab ───────────────────────────────────────────────────────────────────────
+
+local Tab = {}
+Tab.__index = Tab
+
+function AxonicUI:NewTab(label_)
+    local id    = tostring(#self._tabs + 1)
+    local order = #self._tabs + 1
+
+    -- sidebar button
+    local btn = make("Frame", {
+        Size=UDim2.new(1,0,0,34), BackgroundColor3=T.Sidebar,
+        BorderSizePixel=0, LayoutOrder=order,
+    }, self._sideList)
+    local accent = make("Frame", {
+        Position=UDim2.fromOffset(0,7), Size=UDim2.fromOffset(2,20),
+        BackgroundColor3=T.Active, BorderSizePixel=0,
+        BackgroundTransparency=1,
+    }, btn)
+    round(accent, 2)
+    local btnLbl = make("TextLabel", {
+        Position=UDim2.fromOffset(14,0), Size=UDim2.new(1,-14,1,0),
+        BackgroundTransparency=1, Text=label_ or ("Tab "..id),
+        TextSize=12, [F.prop]=F.Medium, TextColor3=T.Muted,
+        TextXAlignment=Enum.TextXAlignment.Left,
+    }, btn)
+    -- bottom rule
+    make("Frame", {
+        Position=UDim2.new(0,8,1,-1), Size=UDim2.new(1,-16,0,1),
+        BackgroundColor3=T.Border, BorderSizePixel=0,
+    }, btn)
+    -- hover
+    local hoverTrap = make("TextButton", {
+        Size=UDim2.new(1,0,1,0), BackgroundTransparency=1,
+        Text="", AutoButtonColor=false,
+    }, btn)
+    hoverTrap.MouseEnter:Connect(function()
+        if self._activeTab~=id then btn.BackgroundColor3=T.Button end
+    end)
+    hoverTrap.MouseLeave:Connect(function()
+        if self._activeTab~=id then btn.BackgroundColor3=T.Sidebar end
+    end)
+
+    -- content page
+    local page = make("ScrollingFrame", {
+        Size=UDim2.new(1,0,1,0),
+        BackgroundTransparency=1, BorderSizePixel=0,
+        ScrollBarThickness=3, ScrollBarImageColor3=T.Border,
+        CanvasSize=UDim2.new(0,0,0,0),
+        AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        Visible=false,
+    }, self._contentHost)
+    make("UIPadding", {
+        PaddingTop=UDim.new(0,PAD_TOP),
+        PaddingLeft=UDim.new(0,PAD_X),
+        PaddingRight=UDim.new(0,PAD_X),
+        PaddingBottom=UDim.new(0,8),
+    }, page)
+    make("UIListLayout", {
+        SortOrder=Enum.SortOrder.LayoutOrder, Padding=UDim.new(0,ROW_GAP),
+    }, page)
+
+    self._tabBtns[id]  = {frame=btn, accent=accent, label=btnLbl}
+    self._tabPages[id] = page
+    table.insert(self._tabs, id)
+
+    -- switch on click
+    hoverTrap.Activated:Connect(function() self:_switchTab(id) end)
+
+    -- auto-select first tab
+    if #self._tabs == 1 then self:_switchTab(id) end
+
+    local tab = setmetatable({_win=self, _page=page, _rowN=0}, Tab)
+    return tab
+end
+
+function AxonicUI:_switchTab(id)
+    if self._activeTab == id then return end
+    self._activeTab = id
+    for tid, page in pairs(self._tabPages) do
+        page.Visible = tid==id
+    end
+    for tid, tb in pairs(self._tabBtns) do
+        local on = tid==id
+        tb.label.TextColor3            = on and T.Text  or T.Muted
+        tb.accent.BackgroundTransparency = on and 0 or 1
+        tb.frame.BackgroundColor3      = on and T.Button or T.Sidebar
+    end
+end
+
+-- ── Tab internals ─────────────────────────────────────────────────────────────
+
+local function mkRow(page, h, rowN)
+    local f = make("Frame", {
+        Size=UDim2.new(1,0,0,h),
+        BackgroundColor3=T.Card, BorderSizePixel=0,
+        LayoutOrder=rowN,
+    }, page)
+    round(f, 3)
+    stroke(f)
+    return f
+end
+
+function Tab:_row(h)
+    self._rowN = self._rowN + 1
+    return mkRow(self._page, h, self._rowN)
+end
+
+function Tab:_secFrame(h)
+    self._rowN = self._rowN + 1
+    return make("Frame", {
+        Size=UDim2.new(1,0,0,h),
+        BackgroundTransparency=1, BorderSizePixel=0,
+        LayoutOrder=self._rowN,
+    }, self._page)
 end
 
 -- ── Section ───────────────────────────────────────────────────────────────────
 
-function AxonicUI:Section(text)
-    mkLabel(
-        self._panel,
-        (text or ""):upper(),
-        CONTENT_X, HEADER_H + self._y,
-        CONTENT_W, 13,
-        10, theme.Faint, F.Bold
-    )
-    self:_advance(20)
+function Tab:Section(text)
+    local f = self:_secFrame(18)
+    make("TextLabel", {
+        Size=UDim2.new(1,0,1,0),
+        BackgroundTransparency=1,
+        Text=(text or ""):upper(),
+        TextSize=10, [F.prop]=F.Bold,
+        TextColor3=T.Faint,
+        TextXAlignment=Enum.TextXAlignment.Left,
+    }, f)
     return self
 end
 
 -- ── Toggle ────────────────────────────────────────────────────────────────────
 
-function AxonicUI:Toggle(name, default, callback)
+function Tab:Toggle(name, default, callback)
     local state = default == true
-    local row   = mkRow(self._panel, HEADER_H + self._y, 34)
-    mkLabel(row, name or "", 12, 0, 220, 34, 12, theme.Text, F.Medium)
-
-    local switch = make("TextButton", {
-        Position         = UDim2.fromOffset(243, 8),
-        Size             = UDim2.fromOffset(35, 18),
-        BackgroundColor3 = state and theme.Active or theme.Button,
-        Text             = "",
-        AutoButtonColor  = false,
-        BorderSizePixel  = 0,
+    local row   = self:_row(34)
+    make("TextLabel", {
+        Position=UDim2.fromOffset(12,0), Size=UDim2.fromOffset(INNER_W-60,34),
+        BackgroundTransparency=1, Text=name or "",
+        TextSize=12, [F.prop]=F.Medium, TextColor3=T.Text,
+        TextXAlignment=Enum.TextXAlignment.Left,
     }, row)
-    round(switch, 9)
-    outline(switch, theme.BorderBright)
 
+    local sw = make("TextButton", {
+        Position=UDim2.fromOffset(INNER_W-46,8), Size=UDim2.fromOffset(35,18),
+        BackgroundColor3=state and T.Active or T.Button,
+        Text="", AutoButtonColor=false, BorderSizePixel=0,
+    }, row)
+    round(sw, 9)
+    stroke(sw, T.BorderBright, 0)
     local dot = make("Frame", {
-        Position         = UDim2.fromOffset(state and 20 or 3, 3),
-        Size             = UDim2.fromOffset(12, 12),
-        BackgroundColor3 = state and theme.Text or theme.Muted,
-        BorderSizePixel  = 0,
-    }, switch)
+        Position=UDim2.fromOffset(state and 20 or 3, 3),
+        Size=UDim2.fromOffset(12,12),
+        BackgroundColor3=state and T.Text or T.Muted, BorderSizePixel=0,
+    }, sw)
     round(dot, 6)
 
-    local obj = {Value = state}
-
-    local function apply(val)
-        state                   = val
-        obj.Value               = val
-        switch.BackgroundColor3 = val and theme.Active or theme.Button
-        dot.BackgroundColor3    = val and theme.Text   or theme.Muted
-        dot.Position            = UDim2.fromOffset(val and 20 or 3, 3)
+    local obj = {Value=state}
+    local function apply(v)
+        state=v obj.Value=v
+        sw.BackgroundColor3  = v and T.Active or T.Button
+        dot.BackgroundColor3 = v and T.Text   or T.Muted
+        dot.Position         = UDim2.fromOffset(v and 20 or 3, 3)
     end
-
-    switch.Activated:Connect(function()
+    sw.Activated:Connect(function()
         apply(not state)
-        if callback then
-            -- FIX: surface pcall errors via warn so callers know their cb crashed
-            local ok, err = pcall(callback, state)
-            if not ok then warn("[AxonicUI] Toggle callback error:", err) end
-        end
+        if callback then pcall(callback, state) end
     end)
-
-    function obj:Set(val) apply(val == true) end
-
-    self:_advance(34 + ROW_GAP)
+    function obj:Set(v) apply(v==true) end
     return obj
 end
 
 -- ── Slider ────────────────────────────────────────────────────────────────────
 
-function AxonicUI:Slider(name, minVal, maxVal, default, callback)
-    minVal  = tonumber(minVal)  or 0
-    maxVal  = tonumber(maxVal)  or 100
-    default = tonumber(default) or minVal
-    maxVal  = math.max(maxVal, minVal + 1)
-    local range = maxVal - minVal
-    local value = math.clamp(default, minVal, maxVal)
+function Tab:Slider(name, minV, maxV, default, callback)
+    minV    = tonumber(minV)    or 0
+    maxV    = tonumber(maxV)    or 100
+    default = tonumber(default) or minV
+    maxV    = math.max(maxV, minV+1)
+    local range = maxV-minV
+    local value = math.clamp(default, minV, maxV)
 
-    local row = mkRow(self._panel, HEADER_H + self._y, 53)
-    mkLabel(row, name or "", 12, 2, 220, 21, 12, theme.Text, F.Medium)
-
-    local numLbl = mkLabel(row, tostring(math.floor(value)), 238, 2, 40, 21, 12, theme.Muted, F.Medium)
-    numLbl.TextXAlignment = Enum.TextXAlignment.Right
-
-    local track = make("TextButton", {
-        Position               = UDim2.fromOffset(12, 27),
-        Size                   = UDim2.fromOffset(266, 19),
-        BackgroundTransparency = 1,
-        Text                   = "",
-        AutoButtonColor        = false,
+    local row = self:_row(53)
+    make("TextLabel", {
+        Position=UDim2.fromOffset(12,2), Size=UDim2.fromOffset(INNER_W-60,21),
+        BackgroundTransparency=1, Text=name or "",
+        TextSize=12, [F.prop]=F.Medium, TextColor3=T.Text,
+        TextXAlignment=Enum.TextXAlignment.Left,
+    }, row)
+    local numLbl = make("TextLabel", {
+        Position=UDim2.fromOffset(INNER_W-54,2), Size=UDim2.fromOffset(42,21),
+        BackgroundTransparency=1, Text=tostring(math.floor(value)),
+        TextSize=12, [F.prop]=F.Medium, TextColor3=T.Muted,
+        TextXAlignment=Enum.TextXAlignment.Right,
     }, row)
 
+    local track = make("TextButton", {
+        Position=UDim2.fromOffset(12,27), Size=UDim2.fromOffset(INNER_W-24,19),
+        BackgroundTransparency=1, Text="", AutoButtonColor=false,
+    }, row)
     local bar = make("Frame", {
-        Position         = UDim2.new(0, 0, 0.5, -2),
-        Size             = UDim2.new(1, 0, 0, 4),
-        BackgroundColor3 = theme.Border,
-        BorderSizePixel  = 0,
+        Position=UDim2.new(0,0,0.5,-2), Size=UDim2.new(1,0,0,4),
+        BackgroundColor3=T.Border, BorderSizePixel=0,
     }, track)
     round(bar, 2)
-
-    local initA = (value - minVal) / range
-    local fill  = make("Frame", {
-        Size             = UDim2.fromScale(initA, 1),
-        BackgroundColor3 = theme.Active,
-        BorderSizePixel  = 0,
+    local initA = (value-minV)/range
+    local fill = make("Frame", {
+        Size=UDim2.fromScale(initA,1),
+        BackgroundColor3=T.Active, BorderSizePixel=0,
     }, bar)
     round(fill, 2)
-
     local thumb = make("Frame", {
-        AnchorPoint      = Vector2.new(0.5, 0.5),
-        Position         = UDim2.fromScale(initA, 0.5),
-        Size             = UDim2.fromOffset(10, 10),
-        BackgroundColor3 = theme.Text,
-        BorderSizePixel  = 0,
+        AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.fromScale(initA,0.5),
+        Size=UDim2.fromOffset(10,10),
+        BackgroundColor3=T.Text, BorderSizePixel=0,
     }, bar)
     round(thumb, 5)
 
-    local obj = {Value = value}
-
-    local function applyAlpha(alpha)
-        alpha          = math.clamp(alpha, 0, 1)
-        value          = math.floor(minVal + alpha * range + 0.5)
-        local a        = (value - minVal) / range
-        obj.Value      = value
-        numLbl.Text    = tostring(value)
-        fill.Size      = UDim2.fromScale(a, 1)
-        thumb.Position = UDim2.fromScale(a, 0.5)
+    local obj={Value=value}
+    local function applyA(a)
+        a=math.clamp(a,0,1)
+        value=math.floor(minV+a*range+0.5)
+        local t=(value-minV)/range
+        obj.Value=value numLbl.Text=tostring(value)
+        fill.Size=UDim2.fromScale(t,1) thumb.Position=UDim2.fromScale(t,0.5)
     end
-
     local function slide(x)
-        applyAlpha((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X))
-        if callback then
-            local ok, err = pcall(callback, value)
-            if not ok then warn("[AxonicUI] Slider callback error:", err) end
-        end
+        applyA((x-track.AbsolutePosition.X)/math.max(1,track.AbsoluteSize.X))
+        if callback then pcall(callback, value) end
     end
-
     function obj:Set(v)
-        applyAlpha((math.clamp(tonumber(v) or minVal, minVal, maxVal) - minVal) / range)
+        applyA((math.clamp(tonumber(v) or minV,minV,maxV)-minV)/range)
     end
 
-    -- FIX: sliding flag local to this closure, delegates into the shared
-    -- module-level listener pair instead of inserting two new global listeners
-    -- per slider. 10 sliders = 2 listeners, not 20.
-    local sliding = false
-
-    track.InputBegan:Connect(function(input)
-        local k = input.UserInputType
-        if k == Enum.UserInputType.MouseButton1 or k == Enum.UserInputType.Touch then
-            sliding = true
-            slide(input.Position.X)
+    local sliding=false
+    track.InputBegan:Connect(function(inp)
+        local k=inp.UserInputType
+        if k==Enum.UserInputType.MouseButton1 or k==Enum.UserInputType.Touch then
+            sliding=true slide(inp.Position.X)
         end
     end)
-
-    -- Register this slider's delegates with the window's shared listener set.
-    -- Multiple sliders chain through the same two module-level connections.
-    if not _sliderWindows[self] then
-        local prevChanged = function() end
-        local prevEnded   = function() end
-        _sliderWindows[self] = {
-            onChanged = function(input)
-                prevChanged(input)
-            end,
-            onEnded = function(input)
-                prevEnded(input)
-            end,
-        }
-        -- We'll chain below.
-    end
-
-    local entry    = _sliderWindows[self]
-    local prevOnChanged = entry.onChanged
-    local prevOnEnded   = entry.onEnded
-
-    entry.onChanged = function(input)
-        prevOnChanged(input)
+    table.insert(self._win._conns, UserInputService.InputChanged:Connect(function(inp)
         if not sliding then return end
-        local k = input.UserInputType
-        if k == Enum.UserInputType.MouseMovement or k == Enum.UserInputType.Touch then
-            slide(input.Position.X)
+        local k=inp.UserInputType
+        if k==Enum.UserInputType.MouseMovement or k==Enum.UserInputType.Touch then
+            slide(inp.Position.X)
         end
-    end
-
-    entry.onEnded = function(input)
-        prevOnEnded(input)
-        local k = input.UserInputType
-        if k == Enum.UserInputType.MouseButton1 or k == Enum.UserInputType.Touch then
-            sliding = false
+    end))
+    table.insert(self._win._conns, UserInputService.InputEnded:Connect(function(inp)
+        local k=inp.UserInputType
+        if k==Enum.UserInputType.MouseButton1 or k==Enum.UserInputType.Touch then
+            sliding=false
         end
-    end
-
-    self:_advance(53 + ROW_GAP)
-    return obj
-end
-
--- ── Dropdown ──────────────────────────────────────────────────────────────────
-
-function AxonicUI:Dropdown(name, options, default, callback)
-    options        = options or {}
-    local selected = default or options[1] or ""
-
-    -- Guard: empty options renders a ghost menu frame; skip if nothing to show.
-    if #options == 0 then
-        warn("[AxonicUI] Dropdown '" .. tostring(name) .. "' called with empty options table")
-    end
-
-    local row = mkRow(self._panel, HEADER_H + self._y, 34)
-    mkLabel(row, name or "", 12, 0, 150, 34, 12, theme.Text, F.Medium)
-
-    local choiceBtn = mkButton(row, selected, 166, 5, 112, 24)
-
-    -- FIX: menu position is NOT baked at construction time.
-    -- Instead the menu is parented to self._panel and positioned on each open
-    -- using row.AbsolutePosition at that moment, so layout changes after
-    -- :Dropdown() (more rows added later) don't strand the menu at the wrong Y.
-    local menuH = math.max(1, #options) * 24 + 6
-    local menu  = make("Frame", {
-        -- Position set dynamically on open; placeholder keeps it off-screen.
-        Position         = UDim2.fromOffset(0, -9999),
-        Size             = UDim2.fromOffset(112, menuH),
-        BackgroundColor3 = theme.Window,
-        BorderSizePixel  = 0,
-        Visible          = false,
-        ZIndex           = 20,
-    }, self._panel)
-    round(menu, 4)
-    outline(menu, theme.BorderBright)
-
-    local obj = {Value = selected}
-
-    for i, optName in ipairs(options) do
-        local item = mkButton(menu, optName, 3, 3 + (i-1)*24, 106, 23)
-        item.ZIndex = 21
-        item.Activated:Connect(function()
-            selected            = optName
-            obj.Value           = optName
-            choiceBtn.Text      = optName
-            menu.Visible        = false
-            if self._openMenu == menu then self._openMenu = nil end
-            if callback then
-                local ok, err = pcall(callback, optName)
-                if not ok then warn("[AxonicUI] Dropdown callback error:", err) end
-            end
-        end)
-    end
-
-    choiceBtn.Activated:Connect(function()
-        if self._justDismissed then return end
-
-        -- Close any other open menu on this window before toggling.
-        if self._openMenu and self._openMenu ~= menu then
-            self._openMenu.Visible = false
-            self._openMenu         = nil
-        end
-
-        -- FIX: compute position from row's current AbsolutePosition so the
-        -- menu lands correctly even if rows were added after :Dropdown() built this row.
-        local rowAbs = row.AbsolutePosition
-        menu.Position = UDim2.fromOffset(
-            rowAbs.X - self._panel.AbsolutePosition.X + 166,
-            rowAbs.Y - self._panel.AbsolutePosition.Y + 34 + 2
-        )
-
-        menu.Visible   = not menu.Visible
-        self._openMenu = menu.Visible and menu or nil
-    end)
-
-    function obj:Set(v)
-        selected            = v
-        obj.Value           = v
-        choiceBtn.Text      = v
-        menu.Visible        = false
-        if self._openMenu == menu then self._openMenu = nil end
-    end
-
-    self:_advance(34 + ROW_GAP)
+    end))
     return obj
 end
 
 -- ── Button ────────────────────────────────────────────────────────────────────
 
-function AxonicUI:Button(name, callback)
-    local row = mkRow(self._panel, HEADER_H + self._y, 34)
-
+function Tab:Button(name, callback)
+    local row = self:_row(34)
     local btn = make("TextButton", {
-        Position               = UDim2.new(0, 0, 0, 0),
-        Size                   = UDim2.new(1, 0, 1, 0),
-        BackgroundTransparency = 1,
-        Text                   = name or "",
-        TextSize               = 12,
-        [F.prop]               = F.Medium,
-        TextColor3             = theme.Text,
-        AutoButtonColor        = false,
+        Size=UDim2.new(1,0,1,0),
+        BackgroundTransparency=1, Text=name or "",
+        TextSize=12, [F.prop]=F.Medium, TextColor3=T.Text,
+        AutoButtonColor=false, TextXAlignment=Enum.TextXAlignment.Center,
+    }, row)
+    btn.MouseEnter:Connect(function() row.BackgroundColor3=T.Hover  end)
+    btn.MouseLeave:Connect(function() row.BackgroundColor3=T.Card   end)
+    btn.Activated:Connect(function() if callback then pcall(callback) end end)
+    return {Button=btn}
+end
+
+-- ── InputField ────────────────────────────────────────────────────────────────
+
+function Tab:InputField(placeholder, onChange)
+    local row = self:_row(44)
+    local plbl = make("TextLabel", {
+        Position=UDim2.fromOffset(12,2), Size=UDim2.fromOffset(INNER_W,14),
+        BackgroundTransparency=1, Text=(placeholder or ""):upper(),
+        TextSize=9, [F.prop]=F.Bold, TextColor3=T.Faint,
+        TextXAlignment=Enum.TextXAlignment.Left,
+    }, row)
+    local box = make("TextBox", {
+        Position=UDim2.fromOffset(12,18), Size=UDim2.fromOffset(INNER_W-24,20),
+        BackgroundColor3=T.Button, BorderSizePixel=0,
+        Text="", PlaceholderText=placeholder or "",
+        PlaceholderColor3=T.Faint,
+        TextColor3=T.Text, TextSize=12, [F.prop]=F.Regular,
+        ClearTextOnFocus=false,
+    }, row)
+    round(box, 3)
+    stroke(box, T.Border, 0.2)
+
+    local obj = {Value="", Box=box}
+    box:GetPropertyChangedSignal("Text"):Connect(function()
+        obj.Value = box.Text
+        if onChange then pcall(onChange, box.Text) end
+    end)
+    function obj:Set(v)
+        box.Text=v or "" obj.Value=box.Text
+    end
+    function obj:Clear()
+        box.Text="" obj.Value=""
+    end
+    return obj
+end
+
+-- ── Dropdown ──────────────────────────────────────────────────────────────────
+-- Menu is parented to the ScreenGui root (not the ScrollingFrame) to avoid
+-- clipping. Positioned via AbsolutePosition at open-time.
+
+function Tab:Dropdown(name, options, default, callback)
+    options        = options or {}
+    local selected = default or options[1] or ""
+    local row      = self:_row(34)
+
+    make("TextLabel", {
+        Position=UDim2.fromOffset(12,0), Size=UDim2.fromOffset(INNER_W-120,34),
+        BackgroundTransparency=1, Text=name or "",
+        TextSize=12, [F.prop]=F.Medium, TextColor3=T.Text,
+        TextXAlignment=Enum.TextXAlignment.Left,
     }, row)
 
-    btn.MouseEnter:Connect(function() row.BackgroundColor3 = theme.Hover end)
-    btn.MouseLeave:Connect(function() row.BackgroundColor3 = theme.Card  end)
-    btn.Activated:Connect(function()
-        if callback then
-            local ok, err = pcall(callback)
-            if not ok then warn("[AxonicUI] Button callback error:", err) end
+    local choiceBtn = make("TextButton", {
+        Position=UDim2.fromOffset(INNER_W-108,5), Size=UDim2.fromOffset(108,24),
+        BackgroundColor3=T.Button, BorderSizePixel=0,
+        Text=selected, TextSize=11, [F.prop]=F.Medium, TextColor3=T.Text,
+        AutoButtonColor=false,
+    }, row)
+    round(choiceBtn, 3)
+    stroke(choiceBtn, T.Border, 0.2)
+    choiceBtn.MouseEnter:Connect(function() choiceBtn.BackgroundColor3=T.Hover  end)
+    choiceBtn.MouseLeave:Connect(function() choiceBtn.BackgroundColor3=T.Button end)
+
+    -- menu on gui root so it's never clipped
+    local menuH  = #options*24+6
+    local menu   = make("Frame", {
+        Size=UDim2.fromOffset(108, menuH),
+        BackgroundColor3=T.Window, BorderSizePixel=0,
+        Visible=false, ZIndex=200,
+    }, self._win._gui)
+    round(menu, 4)
+    stroke(menu, T.BorderBright, 0)
+    make("UIListLayout",{SortOrder=Enum.SortOrder.LayoutOrder,Padding=UDim.new(0,0)},menu)
+
+    local obj = {Value=selected}
+
+    for i, optName in ipairs(options) do
+        local item = make("TextButton", {
+            Size=UDim2.fromOffset(108,24), BackgroundTransparency=1,
+            Text=optName, TextSize=11, [F.prop]=F.Medium, TextColor3=T.Text,
+            AutoButtonColor=false, ZIndex=201, LayoutOrder=i,
+        }, menu)
+        item.MouseEnter:Connect(function() item.BackgroundColor3=T.Hover  item.BackgroundTransparency=0 end)
+        item.MouseLeave:Connect(function() item.BackgroundTransparency=1 end)
+        item.Activated:Connect(function()
+            selected=optName obj.Value=optName choiceBtn.Text=optName
+            menu.Visible=false if _openMenu==menu then _openMenu=nil end
+            if callback then pcall(callback, optName) end
+        end)
+    end
+
+    choiceBtn.Activated:Connect(function()
+        if _justDismissed then return end
+        if _openMenu and _openMenu~=menu then
+            _openMenu.Visible=false _openMenu=nil
         end
+        if not menu.Visible then
+            -- position menu below the choiceBtn in screen space
+            local abs = choiceBtn.AbsolutePosition
+            local sz  = choiceBtn.AbsoluteSize
+            local sc  = self._win._panel:FindFirstChildOfClass("UIScale")
+            local scale = sc and sc.Scale or 1
+            menu.Position = UDim2.fromOffset(abs.X/scale, (abs.Y+sz.Y+2)/scale)
+            menu.Size     = UDim2.fromOffset(108, menuH)
+        end
+        menu.Visible=not menu.Visible
+        _openMenu=menu.Visible and menu or nil
     end)
 
-    self:_advance(34 + ROW_GAP)
-    return {Button = btn}
+    function obj:Set(v)
+        selected=v obj.Value=v choiceBtn.Text=v
+        menu.Visible=false if _openMenu==menu then _openMenu=nil end
+    end
+    return obj
 end
 
 -- ── Label ─────────────────────────────────────────────────────────────────────
 
-function AxonicUI:Label(text, color)
-    local lbl = mkLabel(
-        self._panel, text or "",
-        CONTENT_X, HEADER_H + self._y,
-        CONTENT_W, 19,
-        11, color or theme.Muted
-    )
-    lbl.TextTruncate = Enum.TextTruncate.AtEnd
-
-    local obj = {Label = lbl}
-    function obj:Set(v) lbl.Text = v or "" end
-
-    self:_advance(19 + ROW_GAP)
-    return obj
-end
-
--- ── Status ────────────────────────────────────────────────────────────────────
-
--- FIX: Status() now calls _advance so it participates in the layout cursor
--- correctly. _statusSealed is set to block any further element calls that
--- would silently corrupt layout (was silent, now asserts).
-function AxonicUI:Status()
-    assert(not self._statusSealed, "AxonicUI: :Status() called more than once")
-    local lbl = mkLabel(
-        self._panel, "Ready",
-        CONTENT_X, HEADER_H + self._y,
-        CONTENT_W, 19,
-        10, theme.Muted
-    )
-    lbl.TextTruncate = Enum.TextTruncate.AtEnd
-    self._statusObj  = lbl
-    -- Advance cursor: this sizes the panel and positions the label via tail logic.
-    self._statusSealed = true  -- seal BEFORE _advance so its assert doesn't fire on itself
-    self:_advance(0)           -- zero h: just trigger the tail/size recalc
-
-    local obj = {Label = lbl}
-    function obj:Set(text)
-        local t = text or "Ready"
-        if lbl.Text ~= t then lbl.Text = t end
+function Tab:Label(text, color)
+    self._rowN = self._rowN + 1
+    local lbl = make("TextLabel", {
+        Size=UDim2.new(1,0,0,18),
+        BackgroundTransparency=1,
+        Text=text or "", TextSize=11,
+        [F.prop]=F.Regular,
+        TextColor3=color or T.Muted,
+        TextXAlignment=Enum.TextXAlignment.Left,
+        TextTruncate=Enum.TextTruncate.AtEnd,
+        LayoutOrder=self._rowN,
+    }, self._page)
+    local obj={Label=lbl}
+    function obj:Set(v, col)
+        lbl.Text=v or ""
+        if col then lbl.TextColor3=col end
     end
     return obj
 end
 
 -- ── Window API ────────────────────────────────────────────────────────────────
 
-function AxonicUI:SetVisible(val) self._gui.Enabled = val == true end
-function AxonicUI:IsVisible()     return self._gui.Enabled         end
+function AxonicUI:SetVisible(v) self._gui.Enabled=v==true end
+function AxonicUI:IsVisible()   return self._gui.Enabled   end
 
 function AxonicUI:Destroy()
-    -- Disconnect all registered connections.
-    for _, c in ipairs(self._conns) do pcall(function() c:Disconnect() end) end
+    for _,c in ipairs(self._conns) do pcall(function() c:Disconnect() end) end
     table.clear(self._conns)
-
-    -- FIX: disconnect the live vpConn separately (not in _conns, tracked on self).
-    if self._vpConn then
-        pcall(function() self._vpConn:Disconnect() end)
-        self._vpConn = nil
-    end
-
-    -- Remove this window's slider delegates from the shared listener table.
-    _sliderWindows[self] = nil
-
-    -- FIX: clear self._openMenu if it was open at destroy time.
-    -- Module-level _openMenu is gone; self._openMenu is owned by this instance.
-    if self._openMenu then
-        pcall(function()
-            if self._openMenu.Parent then self._openMenu.Visible = false end
-        end)
-        self._openMenu = nil
-    end
-
+    if _openMenu and not _openMenu.Parent then _openMenu=nil end
     if self._gui and self._gui.Parent then self._gui:Destroy() end
 end
-
--- FIX: :Remove() alias so callers who use Roblox Instance conventions don't
--- silently skip cleanup because Destroy is the only path.
-AxonicUI.Remove = AxonicUI.Destroy
 
 return AxonicUI

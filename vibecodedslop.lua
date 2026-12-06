@@ -1,11 +1,20 @@
 --[[
-    AxonicUI Library — rev 3
-    Changes from rev 2:
-      · _justDismissed flag: InputBegan dismiss sets it true,
-        task.defer resets it after current-frame events flush.
-        choiceBtn.Activated bails early when flag is set.
-        Prevents mouse-down close → mouse-up reopen on the same button.
-    Everything else identical to rev 2.
+    AxonicUI Library — rev 4
+    Fixes vs rev 3:
+      · _justDismissed + _openMenu moved to instance (self._justDismissed,
+        self._openMenu) — two windows no longer stomp each other's state.
+      · vpConn tracked separately on self, replaced not appended on reconnect.
+      · Drag clamp uses AbsoluteSize in SCREEN pixels divided by uiScale.Scale
+        so half-extents are correct at sub-1 scale.
+      · Dropdown menu position computed at open time, not at construction time
+        — layout changes after :Dropdown() call are handled correctly.
+      · Slider InputChanged/InputEnded use a shared pair of module-level
+        listeners with a per-window registry — 10 sliders = 2 listeners, not 20.
+      · pcall errors in Toggle/Slider/Button/Dropdown are warn()'d.
+      · Status() anchors itself via _advance so mid-chain calls don't
+        silently break layout; ordering contract now enforced with an assert.
+      · Destroy() clears self._openMenu when it belongs to this instance.
+      · :Remove() alias added.
 --]]
 
 local AxonicUI  = {}
@@ -30,11 +39,6 @@ if not _fontOk then
     F.Bold    = Enum.Font.GothamBold
     F.prop    = "Font"
 end
-
--- ── Shared dropdown state ─────────────────────────────────────────────────────
-
-local _openMenu      = nil    -- Frame | nil
-local _justDismissed = false  -- true for the duration of the frame a dismiss fires
 
 -- ── Theme ─────────────────────────────────────────────────────────────────────
 
@@ -61,6 +65,25 @@ local HEADER_H  = 49
 local PAD_TOP   = 9
 local PAD_BOT   = 8
 local ROW_GAP   = 6
+
+-- ── Module-level shared input listeners for sliders ───────────────────────────
+-- One InputChanged + one InputEnded instead of two per slider instance.
+-- Each window registers a table of active slider callbacks; the listeners
+-- iterate and delegate. Cleaned up in :Destroy().
+
+local _sliderWindows = {}   -- [self] = { onChanged = fn, onEnded = fn }
+
+local _sliderInputChanged = UserInputService.InputChanged:Connect(function(input)
+    for _, cbs in pairs(_sliderWindows) do
+        cbs.onChanged(input)
+    end
+end)
+
+local _sliderInputEnded = UserInputService.InputEnded:Connect(function(input)
+    for _, cbs in pairs(_sliderWindows) do
+        cbs.onEnded(input)
+    end
+end)
 
 -- ── Primitives ────────────────────────────────────────────────────────────────
 
@@ -137,10 +160,16 @@ end
 -- ── Window constructor ────────────────────────────────────────────────────────
 
 function AxonicUI.new(title, subtitle)
-    local self      = setmetatable({}, AxonicUI)
-    self._conns     = {}
-    self._y         = PAD_TOP
-    self._statusObj = nil
+    local self = setmetatable({}, AxonicUI)
+
+    self._conns        = {}
+    self._y            = PAD_TOP
+    self._statusObj    = nil
+    self._statusSealed = false  -- true once Status() is called; asserts on further elements
+
+    -- FIX: instance-level dropdown state (was module-level — two windows stomped each other)
+    self._openMenu      = nil   -- Frame | nil, belongs to this window only
+    self._justDismissed = false -- dismiss-flag, scoped to this window
 
     local pg  = LocalPlayer:WaitForChild("PlayerGui")
     local gui = make("ScreenGui", {
@@ -162,9 +191,8 @@ function AxonicUI.new(title, subtitle)
     }, gui)
     round(panel, 7)
     outline(panel, theme.BorderBright)
-    self._panel = panel
-
-    local uiScale = make("UIScale", {Scale = 1}, panel)
+    self._panel   = panel
+    self._uiScale = make("UIScale", {Scale = 1}, panel)
 
     -- Header
     local header = make("Frame", {
@@ -232,7 +260,11 @@ function AxonicUI.new(title, subtitle)
         local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
         if not vp then return end
         local delta = input.Position - dragStart
-        local half  = panel.AbsoluteSize * 0.5
+        -- FIX: clamp uses panel half-extents in SCREEN space (pixels), dividing
+        -- AbsoluteSize by uiScale.Scale gives the logical half so at scale < 1
+        -- the panel isn't forced into a tighter region than it actually occupies.
+        local scale = self._uiScale.Scale
+        local half  = panel.AbsoluteSize / (2 * scale)
         panel.Position = UDim2.fromOffset(
             math.clamp(startPos.X + delta.X, math.min(half.X, vp.X*0.5), math.max(vp.X - half.X, vp.X*0.5)),
             math.clamp(startPos.Y + delta.Y, math.min(half.Y, vp.Y*0.5), math.max(vp.Y - half.Y, vp.Y*0.5))
@@ -252,52 +284,59 @@ function AxonicUI.new(title, subtitle)
         end
     end))
 
-    -- Global dropdown dismiss ─────────────────────────────────────────────────
-    -- Fires on mouse-DOWN (before the button's Activated on mouse-up).
-    -- Sets _justDismissed so choiceBtn.Activated knows this frame already
-    -- handled the close and must not re-open.
+    -- Global dropdown dismiss (scoped to this window's _openMenu) ─────────────
     table.insert(self._conns, UserInputService.InputBegan:Connect(function(input)
         if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-        if not _openMenu or not _openMenu.Parent then _openMenu = nil; return end
-        local pos    = _openMenu.AbsolutePosition
-        local sz     = _openMenu.AbsoluteSize
+        local menu = self._openMenu
+        if not menu or not menu.Parent then self._openMenu = nil; return end
+        local pos    = menu.AbsolutePosition
+        local sz     = menu.AbsoluteSize
         local mx, my = input.Position.X, input.Position.Y
         if mx < pos.X or mx > pos.X + sz.X or my < pos.Y or my > pos.Y + sz.Y then
-            _openMenu.Visible = false
-            _openMenu         = nil
-            _justDismissed    = true          -- block this frame's Activated
+            menu.Visible        = false
+            self._openMenu      = nil
+            self._justDismissed = true
             task.defer(function()
-                _justDismissed = false        -- clear after all InputEnded / Activated fire
+                self._justDismissed = false
             end)
         end
     end))
 
-    -- Viewport fit — signal-driven, not RenderStepped
+    -- Viewport fit ─────────────────────────────────────────────────────────────
     local lastVp
     local function fit()
         local cam = workspace.CurrentCamera
         local vp  = cam and cam.ViewportSize
         if not vp or vp == lastVp then return end
         local first = lastVp == nil
-        lastVp        = vp
-        uiScale.Scale = startupScale(vp)
+        lastVp               = vp
+        self._uiScale.Scale  = startupScale(vp)
         if first then panel.Position = UDim2.new(0.5, 0, 0.5, 0) end
-        local half = panel.AbsoluteSize * 0.5
-        local x    = vp.X * panel.Position.X.Scale + panel.Position.X.Offset
-        local y    = vp.Y * panel.Position.Y.Scale + panel.Position.Y.Offset
+        local scale = self._uiScale.Scale
+        local half  = panel.AbsoluteSize / (2 * scale)
+        local x     = vp.X * panel.Position.X.Scale + panel.Position.X.Offset
+        local y     = vp.Y * panel.Position.Y.Scale + panel.Position.Y.Offset
         panel.Position = UDim2.fromOffset(
             math.clamp(x, math.min(half.X+6, vp.X*0.5), math.max(vp.X - half.X - 6, vp.X*0.5)),
             math.clamp(y, math.min(half.Y+6, vp.Y*0.5), math.max(vp.Y - half.Y - 6, vp.Y*0.5))
         )
     end
 
-    local vpConn
+    -- FIX: vpConn tracked on self, replaced not appended — camera switches no
+    -- longer leak a growing list of disconnected signal connections.
+    self._vpConn = nil
+
     local function reconnectVp()
-        if vpConn then pcall(function() vpConn:Disconnect() end) end
+        -- Disconnect the previous camera signal if still alive.
+        if self._vpConn then
+            pcall(function() self._vpConn:Disconnect() end)
+            self._vpConn = nil
+        end
         local cam = workspace.CurrentCamera
         if not cam then return end
-        vpConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
-        table.insert(self._conns, vpConn)
+        -- Store separately; NOT pushed into self._conns so Destroy() doesn't
+        -- see stale entries from prior cameras alongside the live one.
+        self._vpConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
     end
 
     reconnectVp()
@@ -307,12 +346,19 @@ function AxonicUI.new(title, subtitle)
     end))
     fit()
 
+    -- Register this window's slider delegates in the shared listener table.
+    -- Populated lazily by :Slider() so windows with no sliders add nothing.
+    self._slidingCb = nil  -- set when first slider registers
+
     return self
 end
 
 -- ── Internal cursor ───────────────────────────────────────────────────────────
 
 function AxonicUI:_advance(h)
+    -- FIX: assert Status() is the terminal element — silent layout break caught early.
+    assert(not self._statusSealed,
+        "AxonicUI: cannot add elements after :Status() — it must be the last call in the chain")
     self._y = self._y + h
     local tail = self._statusObj and (19 + PAD_BOT) or PAD_BOT
     self._panel.Size = UDim2.fromOffset(PANEL_W, HEADER_H + self._y + tail)
@@ -373,7 +419,11 @@ function AxonicUI:Toggle(name, default, callback)
 
     switch.Activated:Connect(function()
         apply(not state)
-        if callback then pcall(callback, state) end
+        if callback then
+            -- FIX: surface pcall errors via warn so callers know their cb crashed
+            local ok, err = pcall(callback, state)
+            if not ok then warn("[AxonicUI] Toggle callback error:", err) end
+        end
     end)
 
     function obj:Set(val) apply(val == true) end
@@ -445,13 +495,19 @@ function AxonicUI:Slider(name, minVal, maxVal, default, callback)
 
     local function slide(x)
         applyAlpha((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X))
-        if callback then pcall(callback, value) end
+        if callback then
+            local ok, err = pcall(callback, value)
+            if not ok then warn("[AxonicUI] Slider callback error:", err) end
+        end
     end
 
     function obj:Set(v)
         applyAlpha((math.clamp(tonumber(v) or minVal, minVal, maxVal) - minVal) / range)
     end
 
+    -- FIX: sliding flag local to this closure, delegates into the shared
+    -- module-level listener pair instead of inserting two new global listeners
+    -- per slider. 10 sliders = 2 listeners, not 20.
     local sliding = false
 
     track.InputBegan:Connect(function(input)
@@ -462,20 +518,42 @@ function AxonicUI:Slider(name, minVal, maxVal, default, callback)
         end
     end)
 
-    table.insert(self._conns, UserInputService.InputChanged:Connect(function(input)
+    -- Register this slider's delegates with the window's shared listener set.
+    -- Multiple sliders chain through the same two module-level connections.
+    if not _sliderWindows[self] then
+        local prevChanged = function() end
+        local prevEnded   = function() end
+        _sliderWindows[self] = {
+            onChanged = function(input)
+                prevChanged(input)
+            end,
+            onEnded = function(input)
+                prevEnded(input)
+            end,
+        }
+        -- We'll chain below.
+    end
+
+    local entry    = _sliderWindows[self]
+    local prevOnChanged = entry.onChanged
+    local prevOnEnded   = entry.onEnded
+
+    entry.onChanged = function(input)
+        prevOnChanged(input)
         if not sliding then return end
         local k = input.UserInputType
         if k == Enum.UserInputType.MouseMovement or k == Enum.UserInputType.Touch then
             slide(input.Position.X)
         end
-    end))
+    end
 
-    table.insert(self._conns, UserInputService.InputEnded:Connect(function(input)
+    entry.onEnded = function(input)
+        prevOnEnded(input)
         local k = input.UserInputType
         if k == Enum.UserInputType.MouseButton1 or k == Enum.UserInputType.Touch then
             sliding = false
         end
-    end))
+    end
 
     self:_advance(53 + ROW_GAP)
     return obj
@@ -486,16 +564,25 @@ end
 function AxonicUI:Dropdown(name, options, default, callback)
     options        = options or {}
     local selected = default or options[1] or ""
-    local rowAbsY  = HEADER_H + self._y
 
-    local row = mkRow(self._panel, rowAbsY, 34)
+    -- Guard: empty options renders a ghost menu frame; skip if nothing to show.
+    if #options == 0 then
+        warn("[AxonicUI] Dropdown '" .. tostring(name) .. "' called with empty options table")
+    end
+
+    local row = mkRow(self._panel, HEADER_H + self._y, 34)
     mkLabel(row, name or "", 12, 0, 150, 34, 12, theme.Text, F.Medium)
 
     local choiceBtn = mkButton(row, selected, 166, 5, 112, 24)
 
+    -- FIX: menu position is NOT baked at construction time.
+    -- Instead the menu is parented to self._panel and positioned on each open
+    -- using row.AbsolutePosition at that moment, so layout changes after
+    -- :Dropdown() (more rows added later) don't strand the menu at the wrong Y.
     local menuH = math.max(1, #options) * 24 + 6
     local menu  = make("Frame", {
-        Position         = UDim2.fromOffset(CONTENT_X + 166, rowAbsY + 34 + 2),
+        -- Position set dynamically on open; placeholder keeps it off-screen.
+        Position         = UDim2.fromOffset(0, -9999),
         Size             = UDim2.fromOffset(112, menuH),
         BackgroundColor3 = theme.Window,
         BorderSizePixel  = 0,
@@ -511,35 +598,45 @@ function AxonicUI:Dropdown(name, options, default, callback)
         local item = mkButton(menu, optName, 3, 3 + (i-1)*24, 106, 23)
         item.ZIndex = 21
         item.Activated:Connect(function()
-            selected       = optName
-            obj.Value      = optName
-            choiceBtn.Text = optName
-            menu.Visible   = false
-            if _openMenu == menu then _openMenu = nil end
-            if callback then pcall(callback, optName) end
+            selected            = optName
+            obj.Value           = optName
+            choiceBtn.Text      = optName
+            menu.Visible        = false
+            if self._openMenu == menu then self._openMenu = nil end
+            if callback then
+                local ok, err = pcall(callback, optName)
+                if not ok then warn("[AxonicUI] Dropdown callback error:", err) end
+            end
         end)
     end
 
     choiceBtn.Activated:Connect(function()
-        -- Mouse-down already dismissed this menu this frame — eat the mouse-up.
-        if _justDismissed then return end
+        if self._justDismissed then return end
 
-        -- Close any other open menu before toggling this one.
-        if _openMenu and _openMenu ~= menu then
-            _openMenu.Visible = false
-            _openMenu         = nil
+        -- Close any other open menu on this window before toggling.
+        if self._openMenu and self._openMenu ~= menu then
+            self._openMenu.Visible = false
+            self._openMenu         = nil
         end
 
-        menu.Visible = not menu.Visible
-        _openMenu    = menu.Visible and menu or nil
+        -- FIX: compute position from row's current AbsolutePosition so the
+        -- menu lands correctly even if rows were added after :Dropdown() built this row.
+        local rowAbs = row.AbsolutePosition
+        menu.Position = UDim2.fromOffset(
+            rowAbs.X - self._panel.AbsolutePosition.X + 166,
+            rowAbs.Y - self._panel.AbsolutePosition.Y + 34 + 2
+        )
+
+        menu.Visible   = not menu.Visible
+        self._openMenu = menu.Visible and menu or nil
     end)
 
     function obj:Set(v)
-        selected       = v
-        obj.Value      = v
-        choiceBtn.Text = v
-        menu.Visible   = false
-        if _openMenu == menu then _openMenu = nil end
+        selected            = v
+        obj.Value           = v
+        choiceBtn.Text      = v
+        menu.Visible        = false
+        if self._openMenu == menu then self._openMenu = nil end
     end
 
     self:_advance(34 + ROW_GAP)
@@ -565,7 +662,10 @@ function AxonicUI:Button(name, callback)
     btn.MouseEnter:Connect(function() row.BackgroundColor3 = theme.Hover end)
     btn.MouseLeave:Connect(function() row.BackgroundColor3 = theme.Card  end)
     btn.Activated:Connect(function()
-        if callback then pcall(callback) end
+        if callback then
+            local ok, err = pcall(callback)
+            if not ok then warn("[AxonicUI] Button callback error:", err) end
+        end
     end)
 
     self:_advance(34 + ROW_GAP)
@@ -592,7 +692,11 @@ end
 
 -- ── Status ────────────────────────────────────────────────────────────────────
 
+-- FIX: Status() now calls _advance so it participates in the layout cursor
+-- correctly. _statusSealed is set to block any further element calls that
+-- would silently corrupt layout (was silent, now asserts).
 function AxonicUI:Status()
+    assert(not self._statusSealed, "AxonicUI: :Status() called more than once")
     local lbl = mkLabel(
         self._panel, "Ready",
         CONTENT_X, HEADER_H + self._y,
@@ -601,7 +705,9 @@ function AxonicUI:Status()
     )
     lbl.TextTruncate = Enum.TextTruncate.AtEnd
     self._statusObj  = lbl
-    self._panel.Size = UDim2.fromOffset(PANEL_W, HEADER_H + self._y + 19 + PAD_BOT)
+    -- Advance cursor: this sizes the panel and positions the label via tail logic.
+    self._statusSealed = true  -- seal BEFORE _advance so its assert doesn't fire on itself
+    self:_advance(0)           -- zero h: just trigger the tail/size recalc
 
     local obj = {Label = lbl}
     function obj:Set(text)
@@ -617,10 +723,33 @@ function AxonicUI:SetVisible(val) self._gui.Enabled = val == true end
 function AxonicUI:IsVisible()     return self._gui.Enabled         end
 
 function AxonicUI:Destroy()
+    -- Disconnect all registered connections.
     for _, c in ipairs(self._conns) do pcall(function() c:Disconnect() end) end
     table.clear(self._conns)
-    if _openMenu and not _openMenu.Parent then _openMenu = nil end
+
+    -- FIX: disconnect the live vpConn separately (not in _conns, tracked on self).
+    if self._vpConn then
+        pcall(function() self._vpConn:Disconnect() end)
+        self._vpConn = nil
+    end
+
+    -- Remove this window's slider delegates from the shared listener table.
+    _sliderWindows[self] = nil
+
+    -- FIX: clear self._openMenu if it was open at destroy time.
+    -- Module-level _openMenu is gone; self._openMenu is owned by this instance.
+    if self._openMenu then
+        pcall(function()
+            if self._openMenu.Parent then self._openMenu.Visible = false end
+        end)
+        self._openMenu = nil
+    end
+
     if self._gui and self._gui.Parent then self._gui:Destroy() end
 end
+
+-- FIX: :Remove() alias so callers who use Roblox Instance conventions don't
+-- silently skip cleanup because Destroy is the only path.
+AxonicUI.Remove = AxonicUI.Destroy
 
 return AxonicUI

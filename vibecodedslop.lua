@@ -1,29 +1,3 @@
---[[
-    AxonicUI Library — rev 4
-    Fixes over rev 3:
-      · Tab system — Window:NewTab(label) returns a tab object;
-        all widget methods called on the tab, not the window.
-        Sidebar with accent bar, same switch logic as lava hub.
-      · InputField — Tab:InputField(placeholder, onChange) returns {Box, Value=""}.
-        Real TextBox row, matches the card aesthetic.
-      · Notify / coloured status — Window:Notify(msg, good) flashes a bottom
-        bar in green (good=true) or red (good=false), 2.5s auto-dismiss.
-        Separate from the grey Status label.
-      · Status label colour param — Tab:Label(text, color) already existed;
-        Status bar now uses a dedicated coloured frame, not a label.
-      · Tab scroll — each tab content area is a ScrollingFrame; long pages
-        don't clip.
-      · Dropdown Z-order — menu renders on the ScreenGui root so it never
-        clips inside a tab's ScrollingFrame.
-      · Panel height is driven by the sidebar, not content cursor, so the
-        window is a fixed size you pass in (default 540px tall).
-      · Window:NewTab returns a fluent builder; every widget returns self
-        so calls can chain or not, same API either way.
-      · _justDismissed logic carried forward (rev 3 fix retained).
-      · UIScale viewport-fit carried forward.
-      · All connections tracked in self._conns, Destroy() cleans up.
---]]
-
 local AxonicUI  = {}
 AxonicUI.__index = AxonicUI
 
